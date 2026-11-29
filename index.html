@@ -151,6 +151,7 @@ button.on{background:var(--accent);color:var(--accent-ink);border-color:var(--ac
 .item{display:grid;grid-template-columns:18px minmax(0,1fr) auto;gap:2px 8px;align-items:baseline;width:100%;text-align:left;border:0;border-left:3px solid transparent;border-radius:0;background:none;padding:9px 14px 9px 8px;white-space:normal}
 .item:hover{background:var(--hover)}
 .item.on{background:var(--on-bg);color:var(--ink);border-left-color:var(--accent);border-left-width:4px;padding-left:7px}
+.item.opening{background:var(--hover);border-left-color:var(--muted)}
 .item.on .t{color:var(--ink)}
 .item .pin{grid-column:1;justify-self:center;font-size:15px;line-height:1;color:var(--muted);opacity:0;cursor:pointer;font-weight:400}
 .item:hover .pin{opacity:.6}
@@ -839,8 +840,8 @@ const el = {
 };
 
 const S = {
-  root: null, works: [], work: null, docs: [], cur: null,
-  savedTitle: '', savedBody: '', headRaw: '', tagPick: '', dirty: false, saving: false, again: false, pending: null,
+  root: null, works: [], work: null, docs: [], cur: null, openingDoc: null,
+  savedTitle: '', savedBody: '', headRaw: '', tagPick: '', dirty: false, draftSaved: false, draftFirst: 0, saving: false, again: false, pending: null, histPending: null,
   selMode: false, sel: new Set(), backingUp: false, conflict: null, conflictOpen: false, force: null, checking: false, timer: 0, listTimer: 0, draftTimer: 0, firstDirty: 0, filter: '', status: { kind: 'idle' }, toastTimer: 0, histDone: new Set()
 };
 const fmt = n => n.toLocaleString('ko-KR');
@@ -1189,11 +1190,35 @@ async function fileExists(dir, name) {
   try { await dir.getFileHandle(name); return true; }
   catch (e) { if (e.name === 'NotFoundError') return false; if (e.name === 'TypeMismatchError') return true; throw e; }
 }
+// 사용자가 지금 여는 화·저장이 백그라운드 읽기(_더미 기록·전체 목록 읽기)에 밀리지 않게 우선권을 준다.
+let fgCount = 0, fgWaiters = [];
+async function withFgIO(fn) {
+  fgCount++;
+  try { return await fn(); }
+  finally {
+    if (--fgCount <= 0) {
+      fgCount = 0;
+      const ws = fgWaiters.splice(0);
+      for (const r of ws) r();
+    }
+  }
+}
+function waitFgIdle(maxMs = 5000) {
+  if (fgCount <= 0) return Promise.resolve();
+  return new Promise(res => {
+    let done = false;
+    const go = () => { if (!done) { done = true; clearTimeout(t); res(); } };
+    const t = setTimeout(go, maxMs);
+    fgWaiters.push(go);
+  });
+}
+
 async function writeFile(dir, name, text) {
   const fh = await dir.getFileHandle(name, { create: true });
   const w = await fh.createWritable();
   try { await w.write(text); await w.close(); }
   catch (e) { try { await w.abort(); } catch (_) {} throw e; }
+  return fh;
 }
 async function copyFileTo(srcDir, name, dstDir, dstName) {
   const f = await (await srcDir.getFileHandle(name)).getFile();
@@ -1233,21 +1258,26 @@ async function readText(dir, name) {
   const { text, enc } = Core.decodeBytes(await f.arrayBuffer());
   return { text: text.replace(/\r\n?/g, '\n'), mtime: f.lastModified, enc };
 }
-// 이번에 연 뒤 처음 덮어쓰기 직전에, 디스크에 있던 판을 작품/_더미/기록/화 제목/시각.txt 로 한 부 남긴다.
-// 낡은 화면에서 고쳐 최신 글을 덮어써도 여기서 되살릴 수 있다. 화마다 최근 HIST_KEEP개만 둔다.
+// 이번에 연 뒤 처음 덮어쓸 때, 직전에 디스크에 있던 판을 작품/_더미/기록/화 제목/시각.txt 로 한 부 남긴다.
+// 본문 TXT 저장이 느려지지 않게 저장 직후 뒤에서 처리하며, 화마다 최근 HIST_KEEP개만 둔다.
 async function snapshotHistory(dir, fileName, text) {
-  const key = Core.nameKey(dir.name) + '/' + Core.nameKey(fileName);
-  if (S.histDone.has(key) || !text.trim()) return;
+  if (!text.trim()) return;
   try {
+    await waitFgIdle(1500);
     const hd = await (await (await dir.getDirectoryHandle(DUMMY, { create: true })).getDirectoryHandle(HIST, { create: true }))
       .getDirectoryHandle(fileName.replace(/\.txt$/i, ''), { create: true });
     await writeFile(hd, `${stampNow()}.txt`, text);
-    S.histDone.add(key);
     const names = [];
     for await (const [n, h] of hd.entries()) if (h.kind === 'file' && /^\d{4}-\d\d-\d\d \d{6}\.txt$/.test(n)) names.push(n);
     names.sort().reverse();
     for (const n of names.slice(HIST_KEEP)) { try { await hd.removeEntry(n); } catch (e) {} }
   } catch (e) { /* 기록은 보험일 뿐, 실패해도 저장은 계속한다 */ }
+}
+function queueHistory(dir, fileName, text) {
+  const key = Core.nameKey(dir.name) + '/' + Core.nameKey(fileName);
+  if (S.histDone.has(key) || !text.trim()) return;
+  S.histDone.add(key);
+  S.histPending = (S.histPending || Promise.resolve()).then(() => snapshotHistory(dir, fileName, text)).catch(() => {});
 }
 async function backupToDummy(dir, title, label, text) {
   const dummy = await dir.getDirectoryHandle(DUMMY, { create: true });
@@ -1260,7 +1290,7 @@ function describeError(e) {
   const n = e && e.name;
   if (n === 'NotAllowedError' || n === 'SecurityError') return { msg: '폴더 접근 권한이 풀렸습니다.', perm: true };
   if (n === 'NotFoundError') return { msg: '폴더나 파일을 찾을 수 없습니다. 폴더가 옮겨지거나 지워졌나요? (지워진 폴더는 자동으로 다시 만들지 않습니다)', missing: true };
-  if (n === 'NoModificationAllowedError' || n === 'InvalidStateError') return { msg: '파일을 쓸 수 없습니다. 다른 프로그램이 열고 있을 수 있습니다.' };
+  if (n === 'NoModificationAllowedError' || n === 'InvalidStateError') return { msg: '파일을 쓸 수 없습니다. 드라이브 동기화 중이거나 다른 프로그램이 열고 있을 수 있습니다.' };
   if (n === 'QuotaExceededError') return { msg: '저장 공간이 부족합니다.' };
   return { msg: `${n || '오류'}: ${(e && e.message) || e}` };
 }
@@ -1271,15 +1301,26 @@ function showError(e, what) {
   if (d.perm) acts.push({ label: '권한 다시 허용', fn: async () => { try { await ensureWrite(true); hideBanner(); if (S.cur) saveNow(true); } catch (x) { showError(x, what); } } });
   if (d.missing) acts.push({ label: '작품 목록 다시 읽기', fn: () => refreshAll() });
   if (isSave && S.cur) acts.push({ label: '다시 저장', fn: () => saveNow(true) });
-  showBanner('error', isSave ? `저장 실패: ${d.msg} 지금 내용은 화면과 임시 보관본에만 있습니다.` : `${what} 실패: ${d.msg}`, acts);
-  if (isSave) setStatus('error');
+  const safeMsg = S.draftSaved ? '지금 쓴 내용은 화면과 이 기기 복구본에 안전하게 보관되어 있습니다.' : '지금 내용은 화면에 남아 있습니다.';
+  showBanner('error', isSave ? `TXT 저장 지연: ${d.msg} ${safeMsg}` : `${what} 실패: ${d.msg}`, acts);
+  if (isSave) setStatus('error', { retrying: isTransient(e) });
 }
 
 /* ---------- 상태 표시 ---------- */
 function setStatus(kind, extra) {
   S.status = Object.assign({ kind }, extra || {});
-  const t = { idle: '', saved: `저장됨 ${S.status.time || ''}`.trim(), dirty: '수정됨, 저장 대기 중', saving: '저장 중', error: '저장 실패', conflict: '충돌: 자동 저장 멈춤' }[kind] || '';
-  el.status.textContent = t; el.status.className = 'status ' + (kind === 'conflict' ? 'error' : kind);
+  const t = {
+    idle: '',
+    loading: '원고 여는 중…',
+    saved: `저장됨 ${S.status.time || ''}`.trim(),
+    dirty: S.draftSaved ? '수정됨 · 기기에 임시 보관됨' : '수정됨, 저장 대기 중',
+    saving: '저장 중',
+    error: S.status.retrying
+      ? (S.draftSaved ? '저장 재시도 대기 (임시 보관됨)' : '저장 재시도 대기')
+      : (S.draftSaved ? 'TXT 미저장 (임시 보관됨)' : '저장 실패'),
+    conflict: '충돌: 자동 저장 멈춤'
+  }[kind] || '';
+  el.status.textContent = t; el.status.className = 'status ' + (kind === 'conflict' ? 'error' : kind === 'loading' ? 'dirty' : kind);
   const dirtyMark = (kind === 'dirty' || kind === 'saving' || kind === 'error' || kind === 'conflict') ? '● ' : '';
   document.title = S.cur ? `${dirtyMark}${S.cur.title} - 집필기` : '집필기';
   setSaveIcon(kind, t);
@@ -1293,13 +1334,13 @@ const SAVE_ICONS = {
 };
 function setSaveIcon(kind, text) {
   const b = el.btnSave; if (!b) return;
-  const k = kind === 'conflict' ? 'error' : (SAVE_ICONS[kind] ? kind : 'saved');
+  const k = kind === 'conflict' ? 'error' : kind === 'loading' ? 'saving' : (SAVE_ICONS[kind] ? kind : 'saved');
   if (b.dataset.state !== k) { b.dataset.state = k; b.querySelector('svg').innerHTML = SAVE_ICONS[k]; }
   const tip = {
     saved: `${text || '저장됨'} · 누르면 지금 다시 저장 (Ctrl/Cmd+S)`,
-    dirty: '저장 대기 중 · 누르면 바로 저장 (Ctrl/Cmd+S)',
-    saving: '저장 중…',
-    error: `저장 안 됨${text ? ` (${text})` : ''} · 누르면 다시 저장`
+    dirty: `${text || '저장 대기 중'} · 누르면 바로 TXT 저장 (Ctrl/Cmd+S)`,
+    saving: text || '저장 중…',
+    error: `TXT 저장 안 됨${text ? ` (${text})` : ''} · 누르면 다시 저장`
   }[k];
   b.title = tip; b.setAttribute('aria-label', tip);
 }
@@ -1307,7 +1348,9 @@ function setSaveIcon(kind, text) {
 /* ---------- 불러오기 ---------- */
 async function listWorks() {
   const out = [];
-  for await (const [name, h] of S.root.entries()) if (h.kind === 'directory' && !/^[._]/.test(name)) out.push({ name, handle: h });
+  await withFgIO(async () => {
+    for await (const [name, h] of S.root.entries()) if (h.kind === 'directory' && !/^[._]/.test(name)) out.push({ name, handle: h });
+  });
   out.sort((a, b) => Core.compare(Core.norm(a.name), Core.norm(b.name)));
   S.works = out; renderWorks();
 }
@@ -1317,15 +1360,15 @@ async function loadWork(work, seq) {
   el.list.innerHTML = '<li class="empty">불러오는 중…</li>';
   let entries;
   try {
-    entries = await withTimeout((async () => {
+    entries = await withFgIO(() => withTimeout((async () => {
       const files = [];
       for await (const [name, handle] of work.handle.entries()) {
         if (handle.kind === 'file' && /\.txt$/i.test(name)) files.push({ name, handle });
       }
       return files;
-    })(), 30000, '작품 폴더가 응답하지 않습니다. 폴더 연결을 확인한 뒤 새로고침해 주세요.');
+    })(), 30000, '작품 폴더가 응답하지 않습니다. 폴더 연결을 확인한 뒤 새로고침해 주세요.'));
   } catch (e) {
-    if (seq !== S.loadSeq) return false;
+    if (seq !== S.loadSeq) return null;
     if (e && e.name === 'NotFoundError') {
       el.list.innerHTML = '<li class="empty">작품 폴더를 찾을 수 없습니다.</li>';
       showBanner('error', `작품 폴더 “${work.name}”을(를) 찾을 수 없습니다. 지워졌거나 이름이 바뀐 것 같습니다. 목록에서 정리할까요?`, [
@@ -1336,25 +1379,35 @@ async function loadWork(work, seq) {
       el.list.innerHTML = '<li class="empty">불러오지 못했습니다.</li>';
       showError(e, '불러오기');
     }
-    return false;
+    return null;
   }
-  if (seq !== S.loadSeq) return false;
-  // 파일명이 도착하면 먼저 선택할 수 있게 한다. 글자 수와 검색용 본문은 뒤에서 읽는다.
+  if (seq !== S.loadSeq) return null;
+  // 파일명이 도착하면 먼저 선택할 수 있게 한다. 글자 수와 검색용 본문은 선택한 화를 연 뒤 뒤에서 읽는다.
   for (const entry of entries) {
     entry.doc = Object.assign(Core.makeDoc(entry.name, '', 0), { unread: true, reading: true });
   }
   S.docs = entries.map(({ doc }) => doc);
   sortDocs();
   renderList();
-  loadWorkDetails(entries, seq);
-  return true;
+  return entries;
 }
 async function loadWorkDetails(entries, seq) {
-  let next = 0, frame = 0;
+  let next = 0, timer = 0;
+  const flushList = () => {
+    timer = 0;
+    if (seq !== S.loadSeq) return;
+    const focused = el.list.contains(document.activeElement) && document.activeElement.closest('.item');
+    renderListSafe();
+    if (focused) el.list.querySelector(`.item[data-i="${focused.dataset.i}"]`)?.focus({ preventScroll: true });
+  };
   async function readNext() {
     while (seq === S.loadSeq && next < entries.length) {
-      const { name, handle, doc } = entries[next++];
-      if (!doc.unread) continue;
+      await waitFgIdle();
+      if (seq !== S.loadSeq) return;
+      const item = entries[next++];
+      if (!item) break;
+      const { name, handle, doc } = item;
+      if (!doc.unread) { doc.reading = false; continue; }
       try {
         const { bytes, mtime } = await withTimeout((async () => {
           const file = await handle.getFile();
@@ -1369,20 +1422,23 @@ async function loadWorkDetails(entries, seq) {
         if (seq !== S.loadSeq) return;
       }
       doc.reading = false;
-      if (!frame) frame = requestAnimationFrame(() => {
-        frame = 0;
-        if (seq !== S.loadSeq) return;
-        const focused = el.list.contains(document.activeElement) && document.activeElement.closest('.item');
-        renderList();
-        if (focused) el.list.querySelector(`.item[data-i="${focused.dataset.i}"]`)?.focus({ preventScroll: true });
-      });
+      if (!timer) timer = setTimeout(flushList, 180);
     }
   }
-  await Promise.all(Array.from({ length: Math.min(4, entries.length) }, readNext));
+  await Promise.all(Array.from({ length: Math.min(2, entries.length) }, readNext));
+  if (timer) { clearTimeout(timer); timer = 0; }
+  if (seq === S.loadSeq) flushList();
 }
 const sortDocs = () => S.docs.sort((a, b) => Core.compare(a.title, b.title));
 
 /* ---------- 목록 그리기 ---------- */
+// 손가락·마우스로 목록 항목을 누르는 도중에 백그라운드 갱신이 DOM을 갈아엎어 클릭이 씹히는 현상을 막는다.
+let listPointerDown = false, listRenderPending = false, listDownGuardT = 0;
+function renderListSafe() {
+  if (listPointerDown) { listRenderPending = true; return; }
+  listRenderPending = false;
+  renderList();
+}
 function renderWorks() {
   let opts = S.works.map((w, i) => `<option value="${i}">${esc(w.name)}</option>`);
   const stale = S.work && !S.works.some(w => Core.nameKey(w.name) === Core.nameKey(S.work.name));
@@ -1408,6 +1464,7 @@ function visibleOrder() {
 }
 const visibleDocs = () => visibleOrder().map(i => S.docs[i]);
 function renderList() {
+  listRenderPending = false;
   const keep = el.list.scrollTop;
   updateSortBtn();
   if (!S.work) { el.list.innerHTML = '<li class="empty">작품이 없습니다. 위의 “작품 추가”로 첫 작품을 만드세요.</li>'; renderTotals(0, 0, 0, 0); renderWorks(); updatePinBtn(); return; }
@@ -1429,7 +1486,7 @@ function renderList() {
     const tags = d.tags.slice(0, 6).map(t => `<span data-tag="${esc(t)}">${esc(t)}</span>`).join(' ') + (d.tags.length > 6 ? ` +${d.tags.length - 6}` : '');
     const picked = S.selMode && S.sel.has(d.fileName);
     const pin = S.selMode ? '' : `<span class="pin${isPin ? ' on' : ''}" data-pin="1" title="${isPin ? '고정 해제' : '맨 위에 고정'}">${isPin ? '★' : '☆'}</span>`;
-    html += `<li><button type="button" class="item${d === S.cur && !S.selMode ? ' on' : ''}${picked ? ' picked' : ''}${isPin ? ' pinned' : ''}" data-i="${i}">${S.selMode ? '<span class="chk"></span>' : pin}<span class="t">${esc(d.title)}</span>${d.unread ? '' : `<span class="n">${fmt(d.counts.withSpaces)}자</span>`}${d.mtime ? `<span class="m" title="마지막 수정: ${fmtDateTime(d.mtime)}">${fmtAgo(d.mtime)}</span>` : ''}${d.tags.length ? `<span class="tags">${tags}</span>` : ''}</button></li>`;
+    html += `<li><button type="button" class="item${d === S.cur && !S.selMode ? ' on' : ''}${d === S.openingDoc && d !== S.cur && !S.selMode ? ' opening' : ''}${picked ? ' picked' : ''}${isPin ? ' pinned' : ''}" data-i="${i}">${S.selMode ? '<span class="chk"></span>' : pin}<span class="t">${esc(d.title)}</span>${d.unread ? '' : `<span class="n">${fmt(d.counts.withSpaces)}자</span>`}${d.mtime ? `<span class="m" title="마지막 수정: ${fmtDateTime(d.mtime)}">${fmtAgo(d.mtime)}</span>` : ''}${d.tags.length ? `<span class="tags">${tags}</span>` : ''}</button></li>`;
   }
   if (!shown) {
     const empty = reading ? '원고 정보를 읽는 중입니다.'
@@ -1472,25 +1529,30 @@ function renderTotals(count, w, n, shown, unread = 0, reading = 0) {
 }
 
 /* ---------- 편집기 ---------- */
-function showEditor(on) {
+function showEditor(on, skipLayout) {
   el.paper.hidden = !on; el.meter.hidden = !on; el.emptyState.hidden = on;
-  el.btnCopyBody.disabled = !on; el.btnPin.disabled = !on; updateJump();
-  twLayout();
+  el.btnCopyBody.disabled = !on; el.btnPin.disabled = !on;
+  if (!skipLayout) { updateJump(); twLayout(); }
   if (!on) { el.emptyMsg.textContent = S.work ? '왼쪽에서 화를 고르거나 새 화를 만드세요.' : '작품을 만들면 여기에서 쓸 수 있습니다.'; }
 }
-function updateLive() {
+function syncMeter(counts) {
   if (!S.cur) return;
   const v = el.body.value;
-  const c = Core.countText(v); // 태그 줄·제외 구역은 어차피 세지 않으므로 본문만
+  const c = counts || Core.countText(v);
   el.cWith.textContent = fmt(c.withSpaces); el.cWithout.textContent = fmt(c.noSpaces);
   if (el.cExc) {
     const ex = Core.countExcluded(v);
     el.cExc.hidden = !ex;
     if (ex) el.cExc.textContent = `제외 ${fmt(ex)}자`;
   }
-  S.cur.counts = c; S.cur.tags = Core.extractTags(fileText());
-  clearTimeout(S.listTimer); S.listTimer = setTimeout(renderList, 350);
   updateJump();
+  return c;
+}
+function updateLive() {
+  if (!S.cur) return;
+  const c = syncMeter();
+  S.cur.counts = c; S.cur.tags = Core.extractTags(fileText());
+  clearTimeout(S.listTimer); S.listTimer = setTimeout(renderListSafe, 350);
 }
 // 맨 위/맨 아래 버튼: 스크롤할 만큼 길 때만 보인다
 function updateJump() {
@@ -2185,22 +2247,88 @@ function layoutAfterRef() { if (typeof twLayout === 'function') { twLayout(); tw
 function ctxHide() { el.ctxMenu.hidden = true; MENU.doc = null; }
 const MENU = { doc: null };
 
-const DKEY = 'writer.draft';
+const DKEY = 'writer.draft', DKEYS = 'writer.drafts', DRAFT_MAX = 30;
+function loadDraftMap() {
+  const raw = loadJSON(DKEYS);
+  const out = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+  const legacy = loadJSON(DKEY);
+  if (legacy && legacy.work && legacy.file) {
+    const k = posKey(legacy.work, legacy.file);
+    if (!out[k] || (legacy.t || 0) > (out[k].t || 0)) out[k] = legacy;
+    try { localStorage.removeItem(DKEY); } catch (e) {}
+    saveJSON(DKEYS, out);
+  }
+  return out;
+}
+function getDraft(workName, fileName) {
+  if (!workName || !fileName) return null;
+  return loadDraftMap()[posKey(workName, fileName)] || null;
+}
+function saveDraftNow(cur = S.cur, work = S.work, title = el.title.value, body = cur === S.cur ? fileText() : '') {
+  clearTimeout(S.draftTimer); S.draftFirst = 0;
+  if (!cur || !work) return false;
+  const all = loadDraftMap(), k = posKey(work.name, cur.fileName);
+  all[k] = { work: work.name, file: cur.fileName, title, body, t: Date.now() };
+  const ks = Object.keys(all);
+  if (ks.length > DRAFT_MAX) {
+    ks.filter(x => x !== k).sort((a, b) => (all[a].t || 0) - (all[b].t || 0))
+      .slice(0, ks.length - DRAFT_MAX).forEach(x => delete all[x]);
+  }
+  let ok = false;
+  try { localStorage.setItem(DKEYS, JSON.stringify(all)); ok = true; }
+  catch (e) {
+    try { localStorage.setItem(DKEYS, JSON.stringify({ [k]: all[k] })); ok = true; } catch (_) {}
+  }
+  if (ok && cur === S.cur) {
+    S.draftSaved = true;
+    if (S.status.kind === 'dirty') setStatus('dirty');
+  }
+  return ok;
+}
 function scheduleDraft() {
   clearTimeout(S.draftTimer);
+  const now = Date.now();
+  if (!S.draftFirst) S.draftFirst = now;
+  // 쉬지 않고 계속 입력해도 4초마다 한 번씩은 기기 복구본을 갱신한다.
+  if (now - S.draftFirst >= 4000) {
+    if (S.cur && S.dirty) saveDraftNow();
+    return;
+  }
   S.draftTimer = setTimeout(() => {
-    if (!S.cur || !S.dirty) return;
-    saveJSON(DKEY, { work: S.work.name, file: S.cur.fileName, title: el.title.value, body: fileText(), t: Date.now() });
-  }, 1500);
+    if (!S.cur || !S.dirty) { S.draftFirst = 0; return; }
+    saveDraftNow();
+  }, 800);
 }
-const clearDraft = () => { clearTimeout(S.draftTimer); try { localStorage.removeItem(DKEY); } catch (e) {} };
+function clearDraft(workName = S.work && S.work.name, fileName = S.cur && S.cur.fileName) {
+  clearTimeout(S.draftTimer); S.draftFirst = 0;
+  if (S.cur && (!fileName || Core.nameKey(S.cur.fileName) === Core.nameKey(fileName))) S.draftSaved = false;
+  try { localStorage.removeItem(DKEY); } catch (e) {}
+  if (!workName || !fileName) return;
+  const all = loadDraftMap(), k = posKey(workName, fileName);
+  if (k in all) {
+    delete all[k];
+    if (Object.keys(all).length) saveJSON(DKEYS, all);
+    else { try { localStorage.removeItem(DKEYS); } catch (e) {} }
+  }
+}
+function clearWorkDrafts(workName) {
+  clearTimeout(S.draftTimer); S.draftFirst = 0; S.draftSaved = false;
+  if (!workName) return;
+  const all = loadDraftMap(), prefix = Core.nameKey(workName) + '/';
+  let changed = false;
+  for (const k of Object.keys(all)) if (k.startsWith(prefix)) { delete all[k]; changed = true; }
+  if (changed) {
+    if (Object.keys(all).length) saveJSON(DKEYS, all);
+    else { try { localStorage.removeItem(DKEYS); } catch (e) {} }
+  }
+}
 
 // 화면(태그 칸 + 본문)을 파일 내용으로, 파일 내용을 화면으로
 const fileText = () => Core.joinHead(el.tags.value, el.body.value, S.headRaw);
-function setEditorText(t) {
+function setEditorText(t, skipLayout) {
   const { head, body } = Core.splitHead(t);
   S.headRaw = head; el.tags.value = Core.norm(head).replace(/\n$/, '').trim().replace(/[ \t]+/g, ' '); el.body.value = body; // 태그 칸은 맥 앱이 자모 분리로 저장한 태그도 보통 한글로
-  mdSync(); layoutColumn(); // 글 길이가 바뀌면 스크롤바가 생기거나 없어질 수 있다(윈도우)
+  mdSync(); if (!skipLayout) layoutColumn(); // 글 길이가 바뀌면 스크롤바가 생기거나 없어질 수 있다(윈도우)
 }
 function onEdit() {
   mdSync(); refFollow();
@@ -2210,7 +2338,7 @@ function onEdit() {
     if (!S.firstDirty) S.firstDirty = Date.now();
     setStatus('dirty'); scheduleSave(); scheduleDraft();
   } else {
-    S.firstDirty = 0; clearTimeout(S.timer); setStatus('saved', { time: fmtTime(Date.now()) });
+    S.firstDirty = 0; clearTimeout(S.timer); clearDraft(S.work && S.work.name, S.cur.fileName); setStatus('saved', { time: fmtTime(Date.now()) });
   }
   updateLive();
 }
@@ -2231,53 +2359,77 @@ async function saveNow(gesture) {
   const base = S.savedBody;
   S.saving = true; setStatus('saving');
   const cur = S.cur, work = S.work;
-  S.pending = (async () => {
+  S.pending = withFgIO(async () => {
     try {
-      await ensureWrite(gesture);
-      const name = Core.sanitizeName(title);
-      if (!name) throw appErr('empty', '제목이 비어 있습니다. 제목을 입력하세요.');
-      const oldName = cur.fileName;
-      let fileName = name + '.txt';
-      if (Core.nameKey(fileName) === Core.nameKey(oldName)) fileName = oldName; // 같은 파일(맥 자모 분리·대소문자 차이 포함)이면 이름 유지
-      const renaming = fileName !== oldName;
-      if (renaming && await fileExists(work.handle, fileName)) throw appErr('collision', `같은 이름의 화가 이미 있습니다: ${fileName}`);
-      if (!forced) {
-        // 다른 곳(다른 컴퓨터, 메모장 등)에서 파일이 바뀌었으면 덮어쓰지 않고 멈춘다.
-        const disk = await readText(work.handle, oldName);
-        if (!disk) {
-          await S.root.getDirectoryHandle(work.name); // 작품 폴더 자체가 없으면 여기서 NotFoundError
-          throw Object.assign(appErr('conflict', 'missing'), { info: { cur, work, disk: null } });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await ensureWrite(gesture && attempt === 0);
+          const name = Core.sanitizeName(title);
+          if (!name) throw appErr('empty', '제목이 비어 있습니다. 제목을 입력하세요.');
+          const oldName = cur.fileName;
+          let fileName = name + '.txt';
+          if (Core.nameKey(fileName) === Core.nameKey(oldName)) fileName = oldName; // 같은 파일(맥 자모 분리·대소문자 차이 포함)이면 이름 유지
+          const renaming = fileName !== oldName;
+          if (renaming && await fileExists(work.handle, fileName)) throw appErr('collision', `같은 이름의 화가 이미 있습니다: ${fileName}`);
+          let prevText = '';
+          if (!forced) {
+            // 다른 곳(다른 컴퓨터, 메모장 등)에서 파일이 바뀌었으면 덮어쓰지 않고 멈춘다.
+            const disk = await readText(work.handle, oldName);
+            if (!disk) {
+              await S.root.getDirectoryHandle(work.name); // 작품 폴더 자체가 없으면 여기서 NotFoundError
+              throw Object.assign(appErr('conflict', 'missing'), { info: { cur, work, disk: null } });
+            }
+            if (disk.text !== base && disk.text !== body) throw Object.assign(appErr('conflict', 'changed'), { info: { cur, work, disk } });
+            if (disk.text !== body) prevText = disk.text;
+          } else {
+            const disk = await readText(work.handle, oldName).catch(() => null);
+            if (disk && disk.text !== body) prevText = disk.text;
+          }
+          const fh = await writeFile(work.handle, fileName, body);
+          let leftover = '';
+          if (renaming) { try { await moveToDummy(work.handle, oldName); } catch (e) { leftover = oldName; } }
+          // TXT 본문 쓰기는 이미 끝났으므로, 직후 수정 시각 조회가 드라이브에서 잠깐 실패해도 저장 실패로 처리하지 않는다.
+          let mtime = Date.now();
+          try { mtime = (await fh.getFile()).lastModified || mtime; } catch (e) {}
+          Object.assign(cur, Core.makeDoc(fileName, body, mtime, 'utf-8'), { unread: false, reading: false });
+          S.savedTitle = title; S.savedBody = body; if (S.cur === cur) S.headRaw = Core.splitHead(body).head;
+          clearDraft(work.name, oldName);
+          if (renaming) {
+            clearDraft(work.name, fileName);
+            movePos(work.name, oldName, fileName);
+            if (REF.work && Core.nameKey(REF.work.name) === Core.nameKey(work.name) && Core.nameKey(REF.fileName) === Core.nameKey(oldName)) {
+              REF.fileName = fileName; saveJSON(RKEY, { work: work.name, file: fileName });
+            }
+            if (pinSet().has(oldName)) { unpin([oldName]); const ps = pinSet(); ps.add(fileName); writePins(ps); }
+            sortDocs();
+          }
+          if (prevText) queueHistory(work.handle, oldName, prevText);
+          hideBanner();
+          if (leftover) showBanner('info', `이전 파일 “${leftover}”을 정리하지 못했습니다. 폴더에 남아 있으니 직접 확인하세요.`, []);
+          return true;
+        } catch (e) {
+          if (e && e.appCode === 'conflict') { saveDraftNow(cur, work, title, body); S.conflict = e.info; setStatus('conflict'); setTimeout(() => handleConflict(e.info), 0); return false; }
+          // 드라이브 동기화 순간 잠김 같은 일시 오류는 에러 배너를 띄우기 전에 짧게 한 번 먼저 재시도한다.
+          if (attempt === 0 && isTransient(e)) {
+            saveDraftNow(cur, work, title, body);
+            await new Promise(r => setTimeout(r, 700));
+            continue;
+          }
+          saveDraftNow(cur, work, title, body);
+          showError(e); scheduleRetry(e, cur); return false;
         }
-        if (disk.text !== base && disk.text !== body) throw Object.assign(appErr('conflict', 'changed'), { info: { cur, work, disk } });
-        if (disk.text !== body) await snapshotHistory(work.handle, oldName, disk.text);
-      } else {
-        const disk = await readText(work.handle, oldName).catch(() => null);
-        if (disk && disk.text !== body) await snapshotHistory(work.handle, oldName, disk.text);
       }
-      await writeFile(work.handle, fileName, body);
-      let leftover = '';
-      if (renaming) { try { await moveToDummy(work.handle, oldName); } catch (e) { leftover = oldName; } }
-      const f = await (await work.handle.getFileHandle(fileName)).getFile();
-      Object.assign(cur, Core.makeDoc(fileName, body, f.lastModified, 'utf-8'));
-      S.savedTitle = title; S.savedBody = body; if (S.cur === cur) S.headRaw = Core.splitHead(body).head;
-      if (renaming) { movePos(work.name, oldName, fileName); if (REF.work && Core.nameKey(REF.work.name) === Core.nameKey(work.name) && Core.nameKey(REF.fileName) === Core.nameKey(oldName)) { REF.fileName = fileName; saveJSON(RKEY, { work: work.name, file: fileName }); } if (pinSet().has(oldName)) { unpin([oldName]); const ps = pinSet(); ps.add(fileName); writePins(ps); } sortDocs(); }
-      hideBanner();
-      if (leftover) showBanner('info', `이전 파일 “${leftover}”을 정리하지 못했습니다. 폴더에 남아 있으니 직접 확인하세요.`, []);
-      return true;
-    } catch (e) {
-      if (e && e.appCode === 'conflict') { S.conflict = e.info; setStatus('conflict'); setTimeout(() => handleConflict(e.info), 0); return false; }
-      showError(e); scheduleRetry(e, cur); return false;
-    }
-    finally { S.saving = false; }
-  })();
+      return false;
+    } finally { S.saving = false; }
+  });
   const ok = await S.pending;
   if (ok) { S.retryN = 0; clearTimeout(S.retryT); }
   if (ok && S.cur === cur) {
     const changed = el.title.value !== S.savedTitle || fileText() !== S.savedBody;
     S.dirty = changed;
-    if (changed) { S.firstDirty = Date.now(); setStatus('dirty'); scheduleSave(); }
-    else { S.firstDirty = 0; clearDraft(); setStatus('saved', { time: fmtTime(Date.now()) }); }
-    renderList();
+    if (changed) { S.firstDirty = Date.now(); setStatus('dirty'); scheduleSave(); scheduleDraft(); }
+    else { S.firstDirty = 0; clearDraft(work.name, cur.fileName); setStatus('saved', { time: fmtTime(Date.now()) }); }
+    renderListSafe();
   }
   if (S.again) { S.again = false; if (ok) saveNow(gesture); }
   return ok;
@@ -2301,10 +2453,15 @@ function scheduleRetry(e, cur) {
     saveNow(false);
   }, wait);
   const span = el.banner.querySelector('span');
-  if (span) span.textContent += ` ${Math.round(wait / 1000)}초 뒤 자동으로 다시 시도합니다.`;
+  if (span) span.textContent += ` ${Math.round(wait / 1000)}초 뒤 자동으로 다시 저장합니다.`;
 }
 async function flush() {
-  if (S.saving && S.pending) await S.pending;
+  if (S.saving && S.pending) {
+    const ok = await S.pending;
+    if (!S.cur) return true;
+    if (el.title.value === S.savedTitle && fileText() === S.savedBody) return true;
+    if (!ok) return false;
+  }
   if (!S.cur) return true;
   if (el.title.value === S.savedTitle && fileText() === S.savedBody) return true;
   return saveNow(false);
@@ -2343,22 +2500,23 @@ async function handleConflict(info) {
   try { choice = await askConflict(info); } finally { S.conflictOpen = false; }
   if (S.cur !== info.cur) { S.conflict = null; return; }
   if (!choice) {
-    showBanner('error', info.disk ? '이 화가 다른 곳에서 수정되어 자동 저장을 멈췄습니다. 지금 입력은 임시 보관본에만 남습니다.' : '이 화의 파일이 폴더에 없어 자동 저장을 멈췄습니다.', [{ label: '해결하기', fn: () => handleConflict(S.conflict) }]);
+    saveDraftNow(info.cur, info.work);
+    showBanner('error', info.disk ? '이 화가 다른 곳에서 수정되어 자동 저장을 멈췄습니다. 지금 입력은 이 기기 복구본에 보관됩니다.' : '이 화의 파일이 폴더에 없어 자동 저장을 멈췄습니다.', [{ label: '해결하기', fn: () => handleConflict(S.conflict) }]);
     return;
   }
   await resolveConflict(info, choice);
 }
 function applyDisk(cur, disk) {
   S.histDone.clear();
-  Object.assign(cur, Core.makeDoc(cur.fileName, disk.text, disk.mtime, disk.enc));
+  Object.assign(cur, Core.makeDoc(cur.fileName, disk.text, disk.mtime, disk.enc), { unread: false, reading: false });
   const st = el.body.scrollTop, a0 = el.body.selectionStart;
   S.savedTitle = cur.title; S.savedBody = cur.text;
   el.title.value = cur.title; setEditorText(cur.text); unReset();
   const a = Math.min(a0, el.body.value.length);
   el.body.scrollTop = st; try { el.body.setSelectionRange(a, a); } catch (e) {}
-  S.dirty = false; S.firstDirty = 0; clearTimeout(S.timer); clearDraft();
+  S.dirty = false; S.firstDirty = 0; clearTimeout(S.timer); clearDraft(S.work && S.work.name, cur.fileName);
   setStatus('saved', { time: fmtTime(disk.mtime || Date.now()) });
-  updateLive(); renderList();
+  syncMeter(cur.counts); clearTimeout(S.listTimer); renderList();
   if (refIsCur()) refReload();
 }
 async function resolveConflict(info, choice) {
@@ -2388,7 +2546,7 @@ async function checkExternal() {
   try {
     if ((await S.root.queryPermission({ mode: 'readwrite' })) !== 'granted') return;
     const cur = S.cur, work = S.work;
-    const disk = await readText(work.handle, cur.fileName);
+    const disk = await withFgIO(() => readText(work.handle, cur.fileName));
     if (!disk || S.cur !== cur || S.saving || S.conflict) return;
     const ft = fileText();
     if (disk.text === S.savedBody || disk.text === ft) { if (disk.text === ft) S.savedBody = disk.text; return; }
@@ -2399,57 +2557,130 @@ async function checkExternal() {
 }
 
 /* ---------- 화·작품 열기 ---------- */
+// 이미 읽힌 화를 즉시 화면에 띄운 뒤, 뒤에서 디스크 최신본과 대조해 다른 기기 변경이 있으면 반영한다.
+async function verifyOpenedDoc(work, doc, seq) {
+  try {
+    const disk = await withFgIO(() => withTimeout(readText(work.handle, doc.fileName), 30000));
+    if (seq !== S.openSeq || S.work !== work || S.cur !== doc || S.saving || S.conflict) return;
+    if (!disk) {
+      await S.root.getDirectoryHandle(work.name);
+      if (seq !== S.openSeq || S.work !== work || S.cur !== doc || S.dirty) return;
+      showBanner('info', '이 화의 파일이 폴더에 없습니다. 다른 곳에서 지웠거나 제목을 바꿨을 수 있습니다. 새로고침으로 목록을 확인하세요.', [{ label: '새로고침', fn: () => refreshAll() }]);
+      return;
+    }
+    const ft = fileText();
+    if (disk.text === S.savedBody && disk.enc === doc.enc) {
+      if (doc.mtime !== disk.mtime) {
+        doc.mtime = disk.mtime;
+        if (!S.dirty) setStatus('saved', { time: fmtTime(doc.mtime || Date.now()) });
+        renderListSafe();
+      }
+      return;
+    }
+    if (disk.text === ft && el.title.value === S.savedTitle && disk.enc === doc.enc) {
+      doc.mtime = disk.mtime; S.savedBody = disk.text;
+      return;
+    }
+    if (!S.dirty && el.title.value === S.savedTitle && ft === S.savedBody) {
+      const textChanged = disk.text !== doc.text;
+      applyDisk(doc, disk);
+      if (doc.enc === 'euc-kr') showBanner('info', '이 파일은 EUC-KR(ANSI)로 읽었습니다. 저장하면 UTF-8로 바뀝니다.', []);
+      else if (doc.enc === 'utf-8-lossy') showBanner('info', '이 파일은 글자가 깨져 보일 수 있습니다. 내용을 확인하기 전에는 저장하지 마세요.', []);
+      if (textChanged) toast('다른 곳에서 바뀐 내용을 불러왔습니다');
+      return;
+    }
+    handleConflict({ cur: doc, work, disk });
+  } catch (e) { /* 일시적 읽기 지연은 다음 저장·포커스 확인 때 처리 */ }
+}
 async function openDoc(doc) {
   const seq = S.openSeq = (S.openSeq || 0) + 1;
   const work = S.work;
-  if (S.cur) rememberPos();
-  if (S.cur && S.cur !== doc) {
-    const ok = await flush();
-    if (seq !== S.openSeq || S.work !== work) return false;
-    if (!ok && !confirm('저장하지 못했습니다. 그래도 다른 화로 이동할까요? 지금 내용은 임시 보관본에만 남습니다.')) return false;
-    if (seq !== S.openSeq || S.work !== work) return false;
+  if (S.cur) {
+    rememberPos();
+    if (S.dirty) saveDraftNow();
   }
-  clearTimeout(S.timer);
-  // 목록에 읽어 둔 내용이 낡았을 수 있으니 열 때마다 파일을 새로 읽는다.
-  let missing = false;
   try {
-    const disk = await withTimeout(readText(work.handle, doc.fileName), 30000, '원고가 응답하지 않습니다. 파일 연결을 확인한 뒤 다시 열어 주세요.');
-    if (seq !== S.openSeq || S.work !== work) return false;
-    if (!disk) missing = true;
-    else {
-      if (doc.unread || disk.text !== doc.text || disk.enc !== doc.enc) Object.assign(doc, Core.makeDoc(doc.fileName, disk.text, disk.mtime, disk.enc));
-      else doc.mtime = disk.mtime;
-      doc.unread = doc.reading = false;
+    if (S.cur && S.cur !== doc) {
+      if (S.dirty || S.saving) {
+        S.openingDoc = doc; renderList();
+      }
+      const ok = await flush();
+      if (seq !== S.openSeq || S.work !== work) return false;
+      if (!ok) {
+        if (S.conflict && S.conflict.cur === S.cur) return false;
+        if (!confirm('저장하지 못했습니다. 그래도 다른 화로 이동할까요? 지금 쓴 내용은 이 기기 복구본에 안전하게 남아 있습니다.')) return false;
+      }
+      if (seq !== S.openSeq || S.work !== work) return false;
     }
-  } catch (e) {
-    if (seq !== S.openSeq || S.work !== work) return false;
-    if (doc.unread || e?.appCode === 'timeout') { showError(e, '원고 열기'); return false; }
+    clearTimeout(S.timer); clearTimeout(S.retryT); S.retryN = 0;
+    const dr0 = getDraft(work.name, doc.fileName);
+    const needSyncRead = !!doc.unread || !!dr0;
+    let missing = false;
+    if (needSyncRead) {
+      const prevStatus = S.status;
+      S.openingDoc = doc; renderList();
+      if (doc.unread) setStatus('loading');
+      try {
+        const disk = await withFgIO(() => withTimeout(readText(work.handle, doc.fileName), 30000, '원고가 응답하지 않습니다. 파일 연결을 확인한 뒤 다시 열어 주세요.'));
+        if (seq !== S.openSeq || S.work !== work) return false;
+        if (!disk) missing = true;
+        else {
+          if (doc.unread || disk.text !== doc.text || disk.enc !== doc.enc) Object.assign(doc, Core.makeDoc(doc.fileName, disk.text, disk.mtime, disk.enc));
+          else doc.mtime = disk.mtime;
+          doc.unread = doc.reading = false;
+        }
+      } catch (e) {
+        if (seq !== S.openSeq || S.work !== work) return false;
+        setStatus(prevStatus.kind, prevStatus);
+        if (doc.unread || e?.appCode === 'timeout') { showError(e, '원고 열기'); return false; }
+      }
+      if (missing && doc.unread) {
+        setStatus(prevStatus.kind, prevStatus);
+        showBanner('info', '이 화의 파일이 폴더에 없습니다. 새로고침으로 목록을 확인하세요.', [{ label: '새로고침', fn: () => refreshAll() }]);
+        return false;
+      }
+    }
+    S.openingDoc = null;
+    S.conflict = null; S.histDone.clear(); // 열 때마다 첫 덮어쓰기 전 판을 한 부 남긴다
+    S.cur = doc; S.savedTitle = doc.title; S.savedBody = doc.text; S.dirty = false; S.firstDirty = 0; S.draftSaved = false;
+    showEditor(true, true); hideBanner();
+    el.title.value = doc.title; setEditorText(doc.text, true);
+    if (missing) showBanner('info', '이 화의 파일이 폴더에 없습니다. 다른 곳에서 지웠거나 제목을 바꿨을 수 있습니다. 새로고침으로 목록을 확인하세요.', [{ label: '새로고침', fn: () => refreshAll() }]);
+    if (doc.enc === 'euc-kr') showBanner('info', '이 파일은 EUC-KR(ANSI)로 읽었습니다. 저장하면 UTF-8로 바뀝니다.', []);
+    if (doc.enc === 'utf-8-lossy') showBanner('info', '이 파일은 글자가 깨져 보일 수 있습니다. 내용을 확인하기 전에는 저장하지 마세요.', []);
+    const dr = needSyncRead ? getDraft(work.name, doc.fileName) : null;
+    let recovered = false;
+    if (dr) {
+      if (dr.body === doc.text && dr.title === doc.title) {
+        clearDraft(work.name, doc.fileName);
+      } else {
+        const newerOnDisk = doc.mtime && dr.t && dr.t < doc.mtime;
+        const promptMsg = newerOnDisk
+          ? `이 기기에 미저장 복구본(${fmtTime(dr.t)} · ${fmt(Core.countText(dr.body).withSpaces)}자)이 남아 있으나, 파일이 그 뒤에 수정되었습니다(${fmtTime(doc.mtime)} · ${fmt(Core.countText(doc.text).withSpaces)}자).\n복구본을 화면에 불러올까요? (취소하면 새 파일 내용을 유지합니다)`
+          : `저장되지 않은 복구본이 있습니다 (마지막 입력 ${fmtTime(dr.t)} · ${fmt(Core.countText(dr.body).withSpaces)}자). 복구할까요?`;
+        if (confirm(promptMsg)) { el.title.value = dr.title; setEditorText(dr.body, true); recovered = true; }
+        else clearDraft(work.name, doc.fileName);
+      }
+    }
+    el.cSelCell.hidden = true;
+    twLayout(); restorePos(doc); unReset();
+    if (FIND.open) findRun(true);
+    if (refIsCur()) refReload();
+    saveJSON('writer.last', { work: S.work.name, file: doc.fileName });
+    if (recovered) {
+      S.draftSaved = true;
+      onEdit();
+    } else {
+      syncMeter(doc.counts);
+      setStatus('saved', { time: fmtTime(doc.mtime || Date.now()) });
+    }
+    clearTimeout(S.listTimer); renderList();
+    const on = el.list.querySelector('.item.on'); if (on && on.scrollIntoView) on.scrollIntoView({ block: 'nearest' });
+    if (!needSyncRead) verifyOpenedDoc(work, doc, seq);
+    return true;
+  } finally {
+    if (S.openingDoc === doc) { S.openingDoc = null; renderListSafe(); }
   }
-  if (missing && doc.unread) {
-    showBanner('info', '이 화의 파일이 폴더에 없습니다. 새로고침으로 목록을 확인하세요.', [{ label: '새로고침', fn: () => refreshAll() }]);
-    return false;
-  }
-  S.conflict = null; S.histDone.clear(); // 열 때마다 첫 덮어쓰기 전 판을 한 부 남긴다
-  S.cur = doc; S.savedTitle = doc.title; S.savedBody = doc.text; S.dirty = false; S.firstDirty = 0;
-  el.title.value = doc.title; setEditorText(doc.text);
-  showEditor(true); hideBanner();
-  if (missing) showBanner('info', '이 화의 파일이 폴더에 없습니다. 다른 곳에서 지웠거나 제목을 바꿨을 수 있습니다. 새로고침으로 목록을 확인하세요.', [{ label: '새로고침', fn: () => refreshAll() }]);
-  if (doc.enc === 'euc-kr') showBanner('info', '이 파일은 EUC-KR(ANSI)로 읽었습니다. 저장하면 UTF-8로 바뀝니다.', []);
-  if (doc.enc === 'utf-8-lossy') showBanner('info', '이 파일은 글자가 깨져 보일 수 있습니다. 내용을 확인하기 전에는 저장하지 마세요.', []);
-  const dr = loadJSON(DKEY);
-  if (dr && Core.nameKey(dr.work || '') === Core.nameKey(S.work.name) && Core.nameKey(dr.file || '') === Core.nameKey(doc.fileName) && (dr.body !== doc.text || dr.title !== doc.title) && dr.t > doc.mtime) {
-    if (confirm(`저장되지 않은 임시본이 있습니다 (마지막 입력 ${fmtTime(dr.t)}). 복구할까요?`)) { el.title.value = dr.title; setEditorText(dr.body); }
-    else clearDraft();
-  }
-  el.cSelCell.hidden = true;
-  twLayout(); restorePos(doc); unReset();
-  if (FIND.open) findRun(true);
-  if (refIsCur()) refReload();
-  saveJSON('writer.last', { work: S.work.name, file: doc.fileName });
-  onEdit(); if (!S.dirty) setStatus('saved', { time: fmtTime(doc.mtime || Date.now()) });
-  updateLive(); renderList();
-  const on = el.list.querySelector('.item.on'); if (on && on.scrollIntoView) on.scrollIntoView({ block: 'nearest' });
-  return true;
 }
 // 작품 안의 화를 키보드로 위·아래 탐색(윈도우 Ctrl+Alt+↑/↓, 맥 Ctrl+Cmd+↑/↓)
 const isMacOS = () => /mac/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || '');
@@ -2507,26 +2738,34 @@ async function stepDoc(dir) {
 }
 async function selectWork(work, fileName) {
   const seq = S.loadSeq = (S.loadSeq || 0) + 1; // 이 선택의 번호표: 뒤에 다른 선택이 오면 이건 버린다
-  S.openSeq = (S.openSeq || 0) + 1; S.navTarget = null;
+  S.openSeq = (S.openSeq || 0) + 1; S.navTarget = null; S.openingDoc = null;
   S.tagPick = '';
-  if (S.cur) rememberPos();
   if (S.cur) {
+    rememberPos();
+    if (S.dirty) saveDraftNow();
     const ok = await flush();
-    if (seq !== S.loadSeq) return;
-    if (!ok && !confirm('저장하지 못했습니다. 그래도 작품을 바꿀까요?')) { renderWorks(); return; }
+    if (seq !== S.loadSeq) return false;
+    if (!ok) {
+      if (S.conflict && S.conflict.cur === S.cur) { renderWorks(); return false; }
+      if (!confirm('저장하지 못했습니다. 그래도 작품을 바꿀까요? 지금 쓴 내용은 이 기기 복구본에 안전하게 남아 있습니다.')) { renderWorks(); return false; }
+    }
   }
+  clearTimeout(S.timer); clearTimeout(S.retryT); S.retryN = 0;
   S.cur = null; S.conflict = null; S.work = work; S.filter = ''; el.q.value = ''; hideBanner(); endSelect(true);
   showEditor(false); setStatus('idle'); renderWorks();
-  if (!work) { S.docs = []; renderList(); return; }
-  if (!(await loadWork(work, seq)) || seq !== S.loadSeq) return false;
+  if (!work) { S.docs = []; renderList(); return true; }
+  const entries = await loadWork(work, seq);
+  if (!entries || seq !== S.loadSeq) return false;
   const target = fileName && S.docs.find(d => Core.nameKey(d.fileName) === Core.nameKey(fileName));
   if (target) await openDoc(target);
-  return seq === S.loadSeq;
+  if (seq !== S.loadSeq) return false;
+  loadWorkDetails(entries, seq);
+  return true;
 }
 // 사라진 작품을 목록에서 치우고 다른 작품으로 넘어간다.
 async function dropMissingWork(work) {
   if (S.cur && S.dirty && !confirm('이 작품 폴더가 없어 저장되지 않은 내용이 사라집니다. 그래도 정리할까요?')) return;
-  S.cur = null; S.dirty = false; clearTimeout(S.timer); clearDraft();
+  S.cur = null; S.dirty = false; clearTimeout(S.timer); clearWorkDrafts(work && work.name);
   try { await listWorks(); } catch (e) { showError(e, '목록 읽기'); return; }
   await selectWork(S.works[0] || null, null);
 }
@@ -2581,10 +2820,10 @@ async function deleteSelected() {
   try { await ensureWrite(true); } catch (e) { showError(e, '삭제'); return; }
   const done = [], bad = [];
   for (const n of names) {
-    try { await moveToDummy(work.handle, n); done.push(n); } catch (e) { bad.push(n); }
+    try { await moveToDummy(work.handle, n); done.push(n); clearDraft(work.name, n); } catch (e) { bad.push(n); }
   }
   if (curGone && done.includes(S.cur.fileName)) {
-    clearTimeout(S.timer); S.cur = null; S.dirty = false; S.firstDirty = 0; clearDraft();
+    clearTimeout(S.timer); S.cur = null; S.dirty = false; S.firstDirty = 0; S.draftSaved = false;
     showEditor(false); setStatus('idle');
   }
   unpin(done);
@@ -2636,6 +2875,7 @@ async function deleteWork() {
   const ok = await confirmBox('작품 삭제', `“${work.name}” 작품을 삭제합니다.\n폴더 전체가 작업 폴더의 ${DUMMY} 폴더로 옮겨집니다.`, '삭제', true);
   if (!ok) return;
   clearTimeout(S.timer); if (S.saving && S.pending) await S.pending;
+  if (S.histPending) await S.histPending;
   let exists = true;
   try { await S.root.getDirectoryHandle(work.name); } catch (e) { if (e && e.name === 'NotFoundError') exists = false; else { showError(e, '작품 삭제'); return; } }
   if (exists) {
@@ -2643,7 +2883,7 @@ async function deleteWork() {
     catch (e) { showError(e, '작품 삭제'); return; }
   }
   try { const all = loadJSON(PKEY) || {}; delete all[work.name]; saveJSON(PKEY, all); } catch (e) {}
-  S.cur = null; S.dirty = false; S.firstDirty = 0; clearDraft(); S.work = null;
+  S.cur = null; S.dirty = false; S.firstDirty = 0; clearWorkDrafts(work.name); S.work = null;
   try { await listWorks(); } catch (e) { showError(e, '목록 읽기'); return; }
   await selectWork(S.works[0] || null, null);
   toast(exists ? `“${work.name}”을(를) ${DUMMY}로 옮겼습니다` : '이미 없는 폴더라 목록에서만 정리했습니다');
@@ -2660,16 +2900,24 @@ async function renameWork() {
   if (Core.nameKey(name) === Core.nameKey(old.name)) { toast('같은 이름입니다'); return; }
   if (S.works.some(w => Core.nameKey(w.name) === Core.nameKey(name))) { showBanner('error', `같은 이름의 작품이 이미 있습니다: ${name}`, []); return; }
   // 지금 쓰던 내용은 먼저 기존 폴더에도 저장해 둔다.
-  if (S.cur && !(await flush()) && !confirm('기존 폴더에 저장하지 못했습니다. 그래도 새 폴더로 넘어갈까요?')) return;
+  if (S.cur) {
+    if (S.dirty) saveDraftNow();
+    const ok = await flush();
+    if (!ok) {
+      if (S.conflict && S.conflict.cur === S.cur) return;
+      if (!confirm('기존 폴더에 저장하지 못했습니다. 그래도 새 폴더로 넘어갈까요?')) return;
+    }
+  }
+  if (S.histPending) await S.histPending;
   try {
     await ensureWrite(true);
     const handle = await S.root.getDirectoryHandle(name, { create: true });
     let fileName = null;
     if (S.cur) {
       const t = Core.sanitizeName(el.title.value) || Core.sanitizeName(S.cur.title);
-      if (t) { fileName = t + '.txt'; await writeFile(handle, fileName, fileText()); }
+      if (t) { fileName = t + '.txt'; await writeFile(handle, fileName, fileText()); clearDraft(old.name, S.cur.fileName); }
     }
-    S.cur = null; S.dirty = false; S.firstDirty = 0; clearTimeout(S.timer); clearDraft();
+    S.cur = null; S.dirty = false; S.firstDirty = 0; S.draftSaved = false; clearTimeout(S.timer); clearTimeout(S.draftTimer);
     await listWorks();
     await selectWork(S.works.find(w => Core.nameKey(w.name) === Core.nameKey(name)) || { name, handle }, fileName);
     toast(`새 폴더 “${name}”을(를) 만들었습니다`);
@@ -2781,7 +3029,15 @@ async function runBackup() {
     else if ((await bh.queryPermission({ mode: 'readwrite' })) !== 'granted' && (await bh.requestPermission({ mode: 'readwrite' })) !== 'granted') { toast('백업 폴더 접근이 허용되지 않았습니다'); return; }
   } catch (e) { showError(e, '백업'); return; }
   if (await foldersOverlap(S.root, bh)) { showBanner('error', '백업 폴더가 작업 폴더와 겹칩니다. 설정에서 백업 폴더를 다른 곳으로 바꾸세요.', []); return; }
-  if (S.cur && !(await flush()) && !confirm('지금 화를 저장하지 못했습니다. 저장된 내용까지만 백업할까요?')) return;
+  if (S.cur) {
+    if (S.dirty) saveDraftNow();
+    const ok = await flush();
+    if (!ok) {
+      if (S.conflict && S.conflict.cur === S.cur) return;
+      if (!confirm('지금 화를 저장하지 못했습니다. 저장된 내용까지만 백업할까요?')) return;
+    }
+  }
+  if (S.histPending) await S.histPending;
   S.backingUp = true; el.btnBackup.disabled = true; el.btnBackupWhere.disabled = true; el.btnBackup.textContent = '백업 중…';
   const st = { added: 0, changed: 0, same: 0, files: 0, failed: [] };
   try {
@@ -2825,7 +3081,14 @@ async function changeRoot() {
   try { h = await window.showDirectoryPicker({ id: 'writer-root', mode: 'readwrite' }); }
   catch (e) { if (e && e.name !== 'AbortError') showError(e, '폴더 열기'); return; }
   if (S.root && (await S.root.isSameEntry(h).catch(() => false))) { toast('이미 이 폴더입니다'); return; }
-  if (S.cur && !(await flush()) && !confirm('지금 화를 저장하지 못했습니다. 그래도 작업 폴더를 바꿀까요?')) return;
+  if (S.cur) {
+    if (S.dirty) saveDraftNow();
+    const ok = await flush();
+    if (!ok) {
+      if (S.conflict && S.conflict.cur === S.cur) return;
+      if (!confirm('지금 화를 저장하지 못했습니다. 그래도 작업 폴더를 바꿀까요?')) return;
+    }
+  }
   const prev = S.root;
   if (await enterRoot(h, true, prev)) await kvSet('root', h);
 }
@@ -2842,12 +3105,13 @@ async function enterRoot(h, fresh, prev) {
   if (rseq !== S.rootSeq) return false;
   el.gate.hidden = true; el.app.hidden = false;
   applyCfg();
-  if (fresh) { S.cur = null; S.work = null; S.dirty = false; clearTimeout(S.timer); clearDraft(); hideBanner(); }
-  const last = fresh ? {} : (loadJSON('writer.last') || {});
+  // 폴더를 다시 고르더라도 기기에 남아 있던 미저장 복구본(writer.drafts)은 지우지 않고 살려 둔다.
+  if (fresh) { S.cur = null; S.work = null; S.dirty = false; S.draftSaved = false; clearTimeout(S.timer); clearTimeout(S.draftTimer); hideBanner(); }
+  const last = prev ? {} : (loadJSON('writer.last') || {});
   const w = S.works.find(x => last.work && Core.nameKey(x.name) === Core.nameKey(last.work)) || S.works[0] || null;
-  await selectWork(w, w && last.work === w.name ? last.file : null);
+  await selectWork(w, w && last.work && Core.nameKey(last.work) === Core.nameKey(w.name) ? last.file : null);
   if (!w) showEditor(false);
-  const rf = fresh ? null : loadJSON(RKEY);
+  const rf = prev ? null : loadJSON(RKEY);
   const rw = rf && S.works.find(x => Core.nameKey(x.name) === Core.nameKey(rf.work || ''));
   if (rw && rf.file) { REF.work = { name: rw.name, handle: rw.handle }; REF.fileName = rf.file; refLayout(); await refReload(); layoutAfterRef(); }
   else { REF.work = null; refLayout(); }
@@ -2942,8 +3206,23 @@ function wire() {
   el.btnBackupWhere.onclick = async () => { if (S.backingUp) return; const h = await pickBackup(); if (h) toast(`백업 폴더를 “${h.name}”(으)로 정했습니다. 다음 백업부터 여기에 쌓입니다`); };
   el.btnPin.onclick = () => { if (S.cur) togglePin(S.cur.fileName); };
   el.btnSort.onclick = () => { cfg.sortDesc = !cfg.sortDesc; saveCfg(); renderList(); };
-  el.workSel.onchange = () => { const w = S.works[parseInt(el.workSel.value, 10)]; if (w && (!S.work || w.name !== S.work.name)) selectWork(w, null); else renderWorks(); };
+  el.workSel.onchange = () => { const w = S.works[parseInt(el.workSel.value, 10)]; if (w && (!S.work || Core.nameKey(w.name) !== Core.nameKey(S.work.name))) selectWork(w, null); else renderWorks(); };
   el.q.oninput = () => { S.filter = el.q.value; renderList(); };
+  // 손가락·마우스로 목록을 누르고 있는 동안에는 백그라운드 목록 갱신을 잠시 미뤄 탭이 씹히지 않게 한다.
+  const releaseListPointer = () => {
+    clearTimeout(listDownGuardT);
+    setTimeout(() => {
+      listPointerDown = false;
+      if (listRenderPending) renderListSafe();
+    }, 0);
+  };
+  el.list.addEventListener('pointerdown', () => {
+    listPointerDown = true;
+    clearTimeout(listDownGuardT);
+    listDownGuardT = setTimeout(releaseListPointer, 1200);
+  }, { passive: true });
+  window.addEventListener('pointerup', () => { if (listPointerDown) releaseListPointer(); }, true);
+  window.addEventListener('pointercancel', () => { if (listPointerDown) releaseListPointer(); }, true);
   el.list.onclick = e => {
     const tag = e.target.closest('[data-tag]');
     if (tag) { e.stopPropagation(); el.q.value = tag.dataset.tag; S.filter = tag.dataset.tag; renderList(); return; }
@@ -2997,8 +3276,12 @@ function wire() {
     const up = () => { el.refSplit.classList.remove('drag'); el.refSplit.removeEventListener('pointermove', mv); el.refSplit.removeEventListener('pointerup', up); saveCfg(); };
     el.refSplit.addEventListener('pointermove', mv); el.refSplit.addEventListener('pointerup', up);
   });
-  // 편집 영역 크기가 어떤 이유로든 바뀌면(목록·참고 창 폭, 창 크기) 글 줄 정렬을 다시 맞춘다
-  if (window.ResizeObserver) new ResizeObserver(() => { if (!el.paper.hidden) { twLayout(); updateJump(); } }).observe(el.paper);
+  // 편집 영역 크기가 어떤 이유로든 바뀌면(목록·참고 창 폭, 창 크기, 태블릿 키보드 올라옴) 한 프레임 모아서 글 줄 정렬을 맞춘다
+  let paperRoRaf = 0;
+  if (window.ResizeObserver) new ResizeObserver(() => {
+    if (el.paper.hidden || paperRoRaf) return;
+    paperRoRaf = requestAnimationFrame(() => { paperRoRaf = 0; if (!el.paper.hidden) { twLayout(); updateJump(); } });
+  }).observe(el.paper);
   // 왼쪽 목록 폭: 오른쪽 가장자리를 끌어서
   const sideSplit = document.getElementById('sideSplit');
   const sideRelayout = () => { el.app.style.setProperty('--side-w', cfg.sideW + 'px'); refLayout(); twLayout(); twSchedule(); updateJump(); };
@@ -3103,11 +3386,14 @@ function wire() {
     else if ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === 'KeyG' && FIND.open) { e.preventDefault(); findGo(e.shiftKey ? -1 : 1); } // 한글 입력 중이면 key가 'ㄴ'으로 올 수 있어 물리 키(KeyS)도 본다
     else if (e.key === 'Escape' && !e.isComposing && LAY.open && !FIND.open && el.ctxMenu.hidden && !document.querySelector('dialog[open]')) { e.preventDefault(); closeLayout(); }
   });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') { rememberPos(); saveNow(false); } else { checkExternal(); refReload(); } });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') { rememberPos(); if (S.dirty) saveDraftNow(); saveNow(false); }
+    else { checkExternal(); refReload(); }
+  });
   window.addEventListener('focus', () => { checkExternal(); refReload(); });
-  window.addEventListener('pagehide', () => { rememberPos(); saveNow(false); });
-  window.addEventListener('blur', () => { if (S.dirty) saveNow(false); });
-  window.addEventListener('beforeunload', e => { if (S.dirty || S.saving) { e.preventDefault(); e.returnValue = ''; } });
+  window.addEventListener('pagehide', () => { rememberPos(); if (S.dirty) saveDraftNow(); saveNow(false); });
+  window.addEventListener('blur', () => { if (S.dirty) { saveDraftNow(); saveNow(false); } });
+  window.addEventListener('beforeunload', e => { if (S.dirty) saveDraftNow(); if (S.dirty || S.saving) { e.preventDefault(); e.returnValue = ''; } });
 
   // 집필 화면 조절 패널 + 원고 안내선 직접 끌기
   el.btnLayout.onclick = () => LAY.open ? closeLayout() : openLayout();
@@ -3294,7 +3580,7 @@ async function boot() {
     clearTimeout(loadTimer);
   }
 }
-window.__writer = { TW, twCaretY, twToggle, runBackup, checkExternal, cfg, S, Core, saveNow, openDoc, stepDoc, visibleDocs, isMacOS, isDocNavKey, newDoc, selectWork, deleteWork, renameWork, deleteSelected, refreshAll, changeRoot, LAY, LAY_PRESETS, INK_LEVELS, THEMES, deriveCustomTheme, columnMetrics, layoutColumn, applyCfg, openLayout, closeLayout, mdToggleExclude };
+window.__writer = { TW, twCaretY, twToggle, runBackup, checkExternal, cfg, S, Core, saveNow, openDoc, stepDoc, visibleDocs, isMacOS, isDocNavKey, newDoc, selectWork, deleteWork, renameWork, deleteSelected, refreshAll, changeRoot, getDraft, saveDraftNow, clearDraft, LAY, LAY_PRESETS, INK_LEVELS, THEMES, deriveCustomTheme, columnMetrics, layoutColumn, applyCfg, openLayout, closeLayout, mdToggleExclude };
 boot();
 })();
 </script>
