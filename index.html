@@ -1355,18 +1355,51 @@ async function listWorks() {
   S.works = out; renderWorks();
 }
 // 불러오기가 겹치면(느린 드라이브에서 새로고침·작품 선택이 겹칠 때) 가장 나중 것만 살린다.
+async function listChapterFiles(work) {
+  return withTimeout((async () => {
+    const files = [];
+    for await (const [name, handle] of work.handle.entries()) {
+      if (handle.kind === 'file' && /\.txt$/i.test(name)) files.push({ name, handle });
+    }
+    return files;
+  })(), 30000, '작품 폴더가 응답하지 않습니다. 폴더 연결을 확인한 뒤 새로고침해 주세요.');
+}
+
+let checkingChapterNames = false;
+async function refreshChapterNamesOnReturn() {
+  const { work, docs, loadSeq } = S;
+  if (!work || checkingChapterNames || S.selMode || S.saving) return;
+  const known = new Map(docs.map(doc => [doc.fileName, doc]));
+  checkingChapterNames = true;
+  try {
+    const files = await listChapterFiles(work);
+    if (S.work !== work || S.loadSeq !== loadSeq || S.docs !== docs || S.saving ||
+        S.selMode || listPointerDown || document.hidden || docs.length !== known.size ||
+        docs.some(doc => known.get(doc.fileName) !== doc)) return;
+    const names = new Set(files.map(file => file.name));
+    // 열린 화는 외부 삭제 시에도 편집 내용과 기존 충돌 처리 경로를 유지한다.
+    const kept = docs.filter(doc => names.has(doc.fileName) || doc === S.cur);
+    const added = files.filter(file => !known.has(file.name));
+    if (!added.length && kept.length === docs.length) return;
+    for (const entry of added) {
+      entry.doc = Object.assign(Core.makeDoc(entry.name, '', 0), { unread: true, reading: true });
+      kept.push(entry.doc);
+    }
+    S.docs = kept;
+    sortDocs();
+    renderListSafe();
+    if (added.length) loadWorkDetails(added, loadSeq);
+  } catch (e) {
+    // 권한이나 폴더 응답이 일시적으로 끊기면 현재 목록을 보존한다.
+  } finally { checkingChapterNames = false; }
+}
+
 async function loadWork(work, seq) {
   S.docs = [];
   el.list.innerHTML = '<li class="empty">불러오는 중…</li>';
   let entries;
   try {
-    entries = await withFgIO(() => withTimeout((async () => {
-      const files = [];
-      for await (const [name, handle] of work.handle.entries()) {
-        if (handle.kind === 'file' && /\.txt$/i.test(name)) files.push({ name, handle });
-      }
-      return files;
-    })(), 30000, '작품 폴더가 응답하지 않습니다. 폴더 연결을 확인한 뒤 새로고침해 주세요.'));
+    entries = await withFgIO(() => listChapterFiles(work));
   } catch (e) {
     if (seq !== S.loadSeq) return null;
     if (e && e.name === 'NotFoundError') {
@@ -3388,7 +3421,7 @@ function wire() {
   });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') { rememberPos(); if (S.dirty) saveDraftNow(); saveNow(false); }
-    else { checkExternal(); refReload(); }
+    else { checkExternal(); refReload(); refreshChapterNamesOnReturn(); }
   });
   window.addEventListener('focus', () => { checkExternal(); refReload(); });
   window.addEventListener('pagehide', () => { rememberPos(); if (S.dirty) saveDraftNow(); saveNow(false); });
